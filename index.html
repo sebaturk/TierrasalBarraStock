@@ -446,6 +446,129 @@
   function orderDateObj(o){ return parseYMD(o.noteDate) || new Date(o.createdAt); }
   function orderRequester(o){ return o.requestedBy || shortUser(o.createdBy) || "—"; }
   function projectIdLabel(){ try { return firebase.app().options.projectId || ""; } catch(e){ return ""; } }
+
+  /* ---- Valorización del stock ---- */
+  function unitCost(p){ // $ por unidad de stock (la unidad en la que se cuenta)
+    var pr = Number(p.lastPrice);
+    if(!(pr > 0)) return null;
+    var bt = (p.buyType || "").toString().trim();
+    if(!bt || normUnit(bt) === normUnit(p.unit)) return pr;
+    var pk = Number(p.packSize);
+    return pk > 0 ? pr / pk : null;
+  }
+  function stockValue(p){
+    var u = unitCost(p);
+    return u == null ? null : round2(u * (Number(p.current) || 0));
+  }
+  function inventoryTotals(){
+    var total = 0, priced = 0, unpriced = 0;
+    Store.products.forEach(function(p){
+      var v = stockValue(p);
+      if(v == null) unpriced++; else { total += v; priced++; }
+    });
+    return { total: round2(total), priced: priced, unpriced: unpriced };
+  }
+  function loadXLSX(){
+    return new Promise(function(resolve, reject){
+      if(window.XLSX) return resolve(window.XLSX);
+      var s = document.createElement("script");
+      s.src = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+      s.onload = function(){ window.XLSX ? resolve(window.XLSX) : reject(new Error("xlsx")); };
+      s.onerror = function(){ reject(new Error("No se pudo cargar la librería de Excel")); };
+      document.head.appendChild(s);
+    });
+  }
+  function downloadBlob(blob, filename){
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = filename; a.style.display = "none";
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ a.remove(); URL.revokeObjectURL(url); }, 4000);
+  }
+  function stockExportRows(){
+    var order = CATEGORY_ORDER;
+    return Store.products.slice().sort(function(a,b){
+      var ia = order.indexOf(a.category), ib = order.indexOf(b.category);
+      ia = ia < 0 ? 999 : ia; ib = ib < 0 ? 999 : ib;
+      if(ia !== ib) return ia - ib;
+      return String(a.name).localeCompare(String(b.name), "es");
+    });
+  }
+  async function exportStockExcel(){
+    var rows = stockExportRows();
+    var fname = BUSINESS_NAME + "-Stock-" + ymd(new Date()) + ".xlsx";
+    var X;
+    try { X = await loadXLSX(); }
+    catch(e){
+      // Sin conexión a la librería: CSV (Excel también lo abre)
+      var csv = ["Categoría","Producto","Proveedor","Unidad","Stock actual","Se compra por","Contenido","Precio por presentación","Costo por unidad","Valor en stock"].join(",") + "\n" +
+        rows.map(function(p){
+          var u = unitCost(p), v = stockValue(p);
+          return [p.category,p.name,p.provider||"",p.unit||"",Number(p.current)||0,p.buyType||"",p.packSize||"",p.lastPrice==null?"":p.lastPrice,u==null?"":round2(u),v==null?"":v]
+            .map(function(c){ return '"' + String(c).replace(/"/g,'""') + '"'; }).join(",");
+        }).join("\n");
+      downloadBlob(new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" }), fname.replace(".xlsx", ".csv"));
+      showToast("Sin conexión con la librería de Excel: se descargó en CSV");
+      return;
+    }
+    var H = ["Categoría","Producto","Proveedor","Unidad","Stock actual","Se compra por","Contenido","Precio por presentación ($)","Costo por unidad ($)","Valor en stock ($)"];
+    var aoa = [H];
+    rows.forEach(function(p){
+      aoa.push([p.category, p.name, p.provider || "", p.unit || "", Number(p.current) || 0, p.buyType || "", p.packSize ? Number(p.packSize) : "", p.lastPrice != null && p.lastPrice !== "" ? Number(p.lastPrice) : "", "", ""]);
+    });
+    var ws = X.utils.aoa_to_sheet(aoa);
+    var n = rows.length, last = n + 1, money_fmt = '"$"#,##0.00';
+    rows.forEach(function(p, i){
+      var r = i + 2, u = unitCost(p), v = stockValue(p);
+      // Costo por unidad: si el precio es por presentación con contenido, divide; si no, es el mismo precio
+      var bt = (p.buyType || "").toString().trim();
+      var f = u == null ? null : ((!bt || normUnit(bt) === normUnit(p.unit)) ? "H" + r : "H" + r + "/G" + r);
+      ws["I" + r] = u == null ? { t: "s", v: "" } : { t: "n", f: f, v: u, z: '"$"#,##0.00##' };
+      ws["J" + r] = v == null ? { t: "s", v: "" } : { t: "n", f: "E" + r + "*I" + r, v: v, z: money_fmt };
+      if(ws["H" + r] && ws["H" + r].t === "n") ws["H" + r].z = money_fmt;
+    });
+    var T = inventoryTotals();
+    var tr = last + 2;
+    ws["I" + tr] = { t: "s", v: "TOTAL EN STOCK" };
+    ws["J" + tr] = { t: "n", f: "SUM(J2:J" + last + ")", v: T.total, z: money_fmt };
+    if(T.unpriced > 0) ws["A" + tr] = { t: "s", v: T.unpriced + " producto(s) sin precio no están incluidos en el total" };
+    ws["!ref"] = "A1:J" + tr;
+    ws["!cols"] = [{wch:22},{wch:36},{wch:24},{wch:9},{wch:12},{wch:14},{wch:10},{wch:16},{wch:14},{wch:16}];
+
+    function summarySheet(title, keyOf){
+      var map = {}, keys = [];
+      rows.forEach(function(p){
+        var k = keyOf(p) || "(sin dato)";
+        if(!map[k]){ map[k] = { n: 0, v: 0 }; keys.push(k); }
+        map[k].n++; map[k].v += stockValue(p) || 0;
+      });
+      keys.sort(function(a,b){ return map[b].v - map[a].v; });
+      var s = X.utils.aoa_to_sheet([[title, "Productos", "Valor en stock ($)", "% del total"]]);
+      var col = title === "Categoría" ? "A" : "C";
+      keys.forEach(function(k, i){
+        var r = i + 2;
+        s["A" + r] = { t: "s", v: k };
+        s["B" + r] = { t: "n", v: map[k].n };
+        s["C" + r] = (k === "(sin dato)") ? { t: "n", v: round2(map[k].v), z: money_fmt }
+          : { t: "n", f: "SUMIF('Stock valorizado'!" + col + "2:" + col + last + ",A" + r + ",'Stock valorizado'!J2:J" + last + ")", v: round2(map[k].v), z: money_fmt };
+        s["D" + r] = { t: "n", f: "IF(C" + (keys.length + 3) + "=0,0,C" + r + "/C" + (keys.length + 3) + ")", v: T.total ? map[k].v / T.total : 0, z: "0.0%" };
+      });
+      var t = keys.length + 3;
+      s["A" + t] = { t: "s", v: "TOTAL" };
+      s["B" + t] = { t: "n", f: "SUM(B2:B" + (keys.length + 1) + ")", v: rows.length };
+      s["C" + t] = { t: "n", f: "SUM(C2:C" + (keys.length + 1) + ")", v: T.total, z: money_fmt };
+      s["!ref"] = "A1:D" + t;
+      s["!cols"] = [{wch:30},{wch:11},{wch:18},{wch:12}];
+      return s;
+    }
+    var wb = X.utils.book_new();
+    X.utils.book_append_sheet(wb, ws, "Stock valorizado");
+    X.utils.book_append_sheet(wb, summarySheet("Categoría", function(p){ return p.category; }), "Por categoría");
+    X.utils.book_append_sheet(wb, summarySheet("Proveedor", function(p){ return p.provider; }), "Por proveedor");
+    var out = X.write(wb, { bookType: "xlsx", type: "array" });
+    downloadBlob(new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), fname);
+    showToast("Excel descargado");
+  }
   function nextDeliveryDate(prov){
     var days = (prov && prov.deliveryDays) || [];
     if(!days.length) return "";
@@ -714,7 +837,19 @@
     return { urgent:u, pronto:p, camino:c, ok:o, total: Store.products.length };
   }
 
+  function valueNoteText(T){
+    return T.unpriced > 0
+      ? T.priced + ' producto' + (T.priced === 1 ? '' : 's') + ' valorizado' + (T.priced === 1 ? '' : 's') + ' · <b>' + T.unpriced + ' sin precio</b> (cargalo en ✎ de cada producto)'
+      : 'Todos los productos tienen precio';
+  }
+
   function updateLiveCounts(){
+    var svEl = document.getElementById("stock-value");
+    if(svEl){
+      var TT = inventoryTotals();
+      svEl.textContent = money(TT.total);
+      var nEl = document.getElementById("stock-value-note"); if(nEl) nEl.innerHTML = valueNoteText(TT);
+    }
     var c = counts();
     var elU = document.getElementById("cnt-urgent");
     var elP = document.getElementById("cnt-pronto");
@@ -814,6 +949,13 @@
     html += '<div class="stat-card ok" data-goto="stock" data-status="ok"><div class="stat-num" id="cnt-ok">'+c.ok+'</div><div class="stat-label">OK</div></div>';
     html += '<div class="stat-card" style="grid-column:1 / -1;" data-goto="stock" data-status="ALL"><div class="stat-num" id="cnt-total">'+c.total+'</div><div class="stat-label">Productos totales</div></div>';
     html += '</div>';
+
+    var T = inventoryTotals();
+    html += '<div class="card" style="margin:12px 0 4px;">' +
+      '<div class="faint" style="font-size:12px;">Dinero en stock (a costo)</div>' +
+      '<div class="stat-num" id="stock-value" style="font-size:26px;">' + money(T.total) + '</div>' +
+      '<div class="faint" style="font-size:12.5px;margin:4px 0 12px;" id="stock-value-note">' + valueNoteText(T) + '</div>' +
+      '<button class="btn btn-primary btn-block" id="export-xlsx">⬇ Exportar stock a Excel</button></div>';
 
     if(anyOrderDaysConfigured()){
       var reminders = remindersToday();
@@ -921,7 +1063,7 @@
     row += '<span class="dot ' + s + '"></span>';
     row += '<div class="product-info">';
     row += '<div class="product-name">' + esc(p.name) + '</div>';
-    row += '<div class="product-meta">' + esc(p.provider||'—') + ' · min ' + fmtNum(p.min) + ' / max ' + fmtNum(p.max) + ' ' + esc(p.unit) + ' · ' + timeAgo(p.updatedAt) + (p.updatedBy ? ' · ' + esc(shortUser(p.updatedBy)) : '') + '</div>';
+    row += '<div class="product-meta">' + esc(p.provider||'—') + ' · min ' + fmtNum(p.min) + ' / max ' + fmtNum(p.max) + ' ' + esc(p.unit) + ' · ' + timeAgo(p.updatedAt) + (p.updatedBy ? ' · ' + esc(shortUser(p.updatedBy)) : '') + (stockValue(p) != null ? ' · ' + money(stockValue(p)) : '') + '</div>';
     if(p.ordered){
       row += '<div class="camino-line"><span class="badge camino">En camino' + (p.orderedLabel ? ' · ' + esc(p.orderedLabel) : (p.orderedQty ? ' · +' + fmtNum(p.orderedQty) : '')) + '</span>' +
         '<button class="recv-btn" data-receive="' + p.id + '">📦 Recibido</button></div>';
@@ -1082,10 +1224,11 @@
     html += '<div class="field-row"><div class="field"><label>Stock mínimo</label><input id="f-min" type="number" value="' + fmtNum(p.min) + '"></div>';
     html += '<div class="field"><label>Stock máximo</label><input id="f-max" type="number" value="' + fmtNum(p.max) + '"></div></div>';
     html += '<div class="field"><label>Stock actual</label><input id="f-current" type="number" value="' + fmtNum(p.current) + '"></div>';
-    html += '<div style="font-size:12.5px;font-weight:700;color:var(--text-muted);margin:16px 0 8px;">Cómo se compra (para la nota de pedido)</div>';
+    html += '<div style="font-size:12.5px;font-weight:700;color:var(--text-muted);margin:16px 0 8px;">Precio y presentación de compra (valoriza el stock y arma la nota de pedido)</div>';
     html += '<div class="field-row"><div class="field"><label>Se compra por</label><input id="f-buytype" list="type-list" autocomplete="off" placeholder="botella, caja…" value="' + esc(p.buyType || "") + '"></div>' +
       '<div class="field"><label>Contenido (en ' + esc(p.unit || "unidad base") + ')</label><input id="f-packsize" type="number" step="any" min="0" placeholder="Ej: 750" value="' + (p.packSize ? esc(p.packSize) : "") + '"></div></div>';
-    html += '<div class="field"><label>Último precio por presentación ($)</label><input id="f-lastprice" type="number" step="any" min="0" value="' + (p.lastPrice != null && p.lastPrice !== "" ? esc(p.lastPrice) : "") + '"></div>' + typeDatalist();
+    html += '<div class="field"><label>Precio de compra por presentación ($)</label><input id="f-lastprice" type="number" step="any" min="0" inputmode="decimal" value="' + (p.lastPrice != null && p.lastPrice !== "" ? esc(p.lastPrice) : "") + '"></div>' + typeDatalist();
+    html += '<div class="faint" id="f-cost-hint" style="font-size:12.5px;margin:-4px 0 6px;"></div>';
     html += '<div class="sheet-actions">';
     html += '<button class="btn btn-primary btn-block" id="save-product">Guardar</button>';
     html += '</div>';
@@ -1093,6 +1236,21 @@
       html += '<button class="btn btn-danger btn-block" id="delete-product" style="margin-top:8px;">Eliminar producto</button>';
     }
     openModal(html);
+
+    function updateCostHint(){
+      var hint = document.getElementById("f-cost-hint"); if(!hint) return;
+      var tmp = { unit: document.getElementById("f-unit").value.trim(), buyType: document.getElementById("f-buytype").value.trim(),
+        packSize: Number(document.getElementById("f-packsize").value) || 0, lastPrice: document.getElementById("f-lastprice").value };
+      var cur = Number(document.getElementById("f-current").value) || 0;
+      var u = unitCost(tmp);
+      if(!(Number(tmp.lastPrice) > 0)) hint.textContent = "Cargá el precio para que este producto cuente en el dinero en stock.";
+      else if(u == null) hint.textContent = "Falta el contenido (cuántos " + (tmp.unit || "unidades") + " trae cada " + tmp.buyType + ") para calcular el costo por " + (tmp.unit || "unidad") + ".";
+      else hint.innerHTML = "Costo por " + esc(tmp.unit || "unidad") + ": <b>" + money(u) + "</b> · valor del stock actual: <b>" + money(u * cur) + "</b>";
+    }
+    ["f-unit","f-buytype","f-packsize","f-lastprice","f-current"].forEach(function(id){
+      var el = document.getElementById(id); if(el) el.addEventListener("input", updateCostHint);
+    });
+    updateCostHint();
 
     document.getElementById("save-product").onclick = function(){
       var name = document.getElementById("f-name").value.trim();
@@ -1547,6 +1705,12 @@
       });
     });
 
+    var expBtn = document.getElementById("export-xlsx");
+    if(expBtn) expBtn.addEventListener("click", async function(){
+      expBtn.disabled = true; var t0 = expBtn.textContent; expBtn.textContent = "Generando…";
+      try { await exportStockExcel(); } catch(e){ console.error(e); showToast("No se pudo exportar. Probá de nuevo"); }
+      expBtn.disabled = false; expBtn.textContent = t0;
+    });
     document.querySelectorAll("[data-goto]").forEach(function(el){
       el.addEventListener("click", function(){
         State.tab = "stock";
